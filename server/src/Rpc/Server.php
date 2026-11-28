@@ -79,7 +79,22 @@ final class Server
 	private bool $shutdown = false;
 	private bool $exit = false;
 
+	/**
+	 * Идущий проход проверки проекта (см. diagnoseAll): список файлов, позиция
+	 * и накопленные итоги. Живёт между запросами — проверка идёт порциями.
+	 *
+	 * @var array{id: string, files: array<int, string>, cursor: int, checked: int, found: int, truncated: bool}|null
+	 */
+	private ?array $scan = null;
+
 	private const JS_LANGUAGES = ['javascript', 'javascriptreact'];
+
+	/**
+	 * Сколько миллисекунд считать за один ответ клиенту. Между порциями сервер
+	 * читает stdin, поэтому подсказки ждут не конца проверки, а одну порцию.
+	 * Больше — заметная задержка подсказок, меньше — лишние запросы.
+	 */
+	private const SCAN_SLICE_MS = 60;
 
 	public function __construct(private readonly StdioTransport $transport)
 	{
@@ -223,6 +238,10 @@ final class Server
 				break;
 			case 'workspace/diagnoseAll':
 				$this->respond($id, $this->diagnoseAll($params));
+				break;
+			case 'workspace/cancelDiagnoseAll':
+				// Пользователь остановил проверку: забудем список файлов прохода.
+				$this->scan = null;
 				break;
 			case 'textDocument/codeLens':
 				$this->respond($id, $this->codeLens($params));
@@ -1026,8 +1045,13 @@ final class Server
 	}
 
 	/**
-	 * Диагностика по всему проекту: обходит файлы выбранного режима и
+	 * Диагностика по всему проекту порциями: обходит файлы выбранного режима и
 	 * публикует результаты для каждого.
+	 *
+	 * Порциями — чтобы проверка не держала очередь запросов: пока порция
+	 * считается, подсказки ждут её конца (десятки миллисекунд), а не всей
+	 * проверки. Клиент присылает следующий запрос с `scanId` из ответа, пока
+	 * `done` не станет true.
 	 *
 	 * `scope=index` — проиндексированные PHP-файлы (сначала файлы проекта),
 	 * действует лимит из настроек. `scope=local` — PHP и JS-файлы папки
@@ -1036,9 +1060,55 @@ final class Server
 	 * весь `local`.
 	 *
 	 * @param array<string, mixed> $params
-	 * @return array{files: int, diagnostics: int, truncated: bool}
+	 * @return array{files: int, diagnostics: int, truncated: bool, scanId: string, cursor: int, total: int, done: bool}
 	 */
 	private function diagnoseAll(array $params): array
+	{
+		$scanId = is_string($params['scanId'] ?? null) ? $params['scanId'] : '';
+		// Пустой или чужой scanId — новый проход: старый список файлов не
+		// подходит (другие режим, папки, лимит; либо сервер перезапустился).
+		if ($this->scan === null || $scanId === '' || $scanId !== $this->scan['id']) {
+			$this->scan = $this->beginScan($params);
+		}
+		// Открытые документы ждут пересчёта: отдаём их до следующей порции,
+		// иначе диагностика в редакторе ждала бы конца всей проверки.
+		if ($this->pendingDiagnostics !== []) {
+			$this->flushDiagnostics();
+		}
+
+		$deadline = hrtime(true) + self::SCAN_SLICE_MS * 1_000_000;
+		$total = count($this->scan['files']);
+		while ($this->scan['cursor'] < $total) {
+			$this->scanFile($this->scan['files'][$this->scan['cursor']]);
+			$this->scan['cursor']++;
+			if (hrtime(true) >= $deadline) {
+				break;
+			}
+		}
+		$done = $this->scan['cursor'] >= $total;
+		$result = [
+			'files' => $this->scan['checked'],
+			'diagnostics' => $this->scan['found'],
+			'truncated' => $this->scan['truncated'],
+			'scanId' => $this->scan['id'],
+			'cursor' => $this->scan['cursor'],
+			'total' => $total,
+			'done' => $done,
+		];
+		if ($done) {
+			$this->scan = null;
+		}
+		return $result;
+	}
+
+	/**
+	 * Начать проход проверки. Список файлов строится один раз, чтобы порции
+	 * шли по стабильному списку и обход диска не повторялся на каждой.
+	 *
+	 * @param array<string, mixed> $params
+	 * @return array{id: string, files: array<int, string>, cursor: int, checked: int, found: int, truncated: bool}
+	 */
+	private function beginScan(array $params): array
 	{
 		$limit = (int) ($params['limit'] ?? 500);
 		$limit = max(1, min(2000, $limit));
@@ -1047,43 +1117,50 @@ final class Server
 		$files = $scope === 'local'
 			? $this->localFiles($folders)
 			: $this->repository->indexedPhpFiles($limit, true);
-		$scanned = 0;
-		$found = 0;
-		foreach ($files as $file) {
-			if (str_starts_with($file, '<') || !is_file($file)) {
-				continue;
-			}
-			$language = $this->languageForFile($file);
-			if ($language === null) {
-				continue;
-			}
-			$size = @filesize($file);
-			if ($size === false || $size > 2_000_000) {
-				continue;
-			}
-			$uri = Paths::pathToUri($file);
-			$document = $this->documents[$uri] ?? null;
-			if ($document === null) {
-				$text = @file_get_contents($file);
-				if (!is_string($text)) {
-					continue;
-				}
-				$document = new TextDocument($uri, $language, $text);
-			}
-			$diagnostics = $this->collectDiagnostics($document);
-			$this->notify('textDocument/publishDiagnostics', [
-				'uri' => $uri,
-				'diagnostics' => $diagnostics,
-			]);
-			$scanned++;
-			$found += count($diagnostics);
-		}
 		return [
-			'files' => $scanned,
-			'diagnostics' => $found,
+			'id' => bin2hex(random_bytes(8)),
+			'files' => $files,
+			'cursor' => 0,
+			'checked' => 0,
+			'found' => 0,
 			// В режиме local лимита нет: обходим всю выбранную часть целиком.
 			'truncated' => $scope === 'index' && count($files) >= $limit,
 		];
+	}
+
+	/** Проверить один файл прохода и опубликовать его диагностику. */
+	private function scanFile(string $file): void
+	{
+		if ($this->scan === null) {
+			return;
+		}
+		if (str_starts_with($file, '<') || !is_file($file)) {
+			return;
+		}
+		$language = $this->languageForFile($file);
+		if ($language === null) {
+			return;
+		}
+		$size = @filesize($file);
+		if ($size === false || $size > 2_000_000) {
+			return;
+		}
+		$uri = Paths::pathToUri($file);
+		$document = $this->documents[$uri] ?? null;
+		if ($document === null) {
+			$text = @file_get_contents($file);
+			if (!is_string($text)) {
+				return;
+			}
+			$document = new TextDocument($uri, $language, $text);
+		}
+		$diagnostics = $this->collectDiagnostics($document);
+		$this->notify('textDocument/publishDiagnostics', [
+			'uri' => $uri,
+			'diagnostics' => $diagnostics,
+		]);
+		$this->scan['checked']++;
+		$this->scan['found'] += count($diagnostics);
 	}
 
 	/**

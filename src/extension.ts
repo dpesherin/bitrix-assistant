@@ -224,10 +224,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<Active
 			.then(async () => {
 				statusBar.setIndexing(false);
 				indexView.refresh();
+				// Только открытые файлы: проверка всего проекта запускается
+				// командой «Проверить весь проект», иначе она шла бы при каждом
+				// старте окна.
 				lsp.refreshDiagnostics();
-				// Problems по всему проекту: LSP иначе присылает диагностику
-				// только для открытых файлов, и после перезагрузки окна она пуста.
-				void runProjectScan(ext);
 			})
 			.catch((err) => {
 				statusBar.setIndexing(false);
@@ -1404,30 +1404,6 @@ async function pickLocalFolders(
 }
 
 /**
- * Проверка всего проекта после индексации (настройка bitrix.diagnostics.projectScan).
- * Ошибки не показываем: если LSP не поднялся, диагностика придёт по открытым файлам.
- * Режим и папки берём сохранённые за проектом, без диалога — их уже выбрал человек.
- */
-async function runProjectScan(ext: ActiveExtension): Promise<void> {
-	const config = vscode.workspace.getConfiguration('bitrix');
-	if (!config.get<boolean>('diagnostics.projectScan', true)) {
-		return;
-	}
-	const limit = config.get<number>('diagnostics.projectLimit', 500);
-	const folder = activeFolder();
-	const scope = ext.diagnosticsScope.scope(folder);
-	const folders = scope === 'local' ? ext.diagnosticsScope.localFolders(folder) : [];
-	try {
-		const result = await ext.lsp.diagnoseAll(limit, scope, folders);
-		log().info(
-			`Проверка проекта (${diagnosticsTargetLabel(scope, folders)}): файлов ${result.files}, диагностик ${result.diagnostics}`,
-		);
-	} catch (err) {
-		log().debug(`Проверка проекта пропущена: ${errorMessage(err)}`);
-	}
-}
-
-/**
  * «Проверить весь проект»: выбор режима, для local — ещё и папок внутри него,
  * затем сама проверка. Выбор запоминается за папкой проекта и в следующий раз
  * стоит по умолчанию.
@@ -1477,9 +1453,23 @@ async function diagnoseAll(ext: ActiveExtension): Promise<void> {
 			{
 				location: vscode.ProgressLocation.Notification,
 				title: `Bitrix Assistant: проверка проекта (${diagnosticsTargetLabel(scope, folders)})`,
+				cancellable: true,
 			},
-			() => ext.lsp.diagnoseAll(limit, scope, folders),
+			(progress, token) =>
+				ext.lsp.diagnoseAll(limit, scope, folders, {
+					token,
+					onProgress: (value) =>
+						progress.report({
+							message: value.total > 0 ? `проверено ${value.cursor} из ${value.total}` : undefined,
+						}),
+				}),
 		);
+		if (result.cancelled) {
+			void vscode.window.showInformationMessage(
+				`Bitrix Assistant: проверка остановлена — проверено файлов: ${result.files}, диагностик: ${result.diagnostics}.`,
+			);
+			return;
+		}
 		const suffix = result.truncated
 			? ` Проверены первые ${result.files} файлов, лимит можно увеличить в настройках.`
 			: '';
@@ -1537,9 +1527,9 @@ async function runIndexCommand(ext: ActiveExtension, full: boolean): Promise<voi
 					await ext.indexer.sync(report, token);
 				}
 				ext.indexView.refresh();
+				// Пересчёт только открытых файлов: весь проект — по команде.
 				ext.lsp.refreshDiagnostics();
-				void runProjectScan(ext);
-						const stats = await ext.indexer.stats();
+				const stats = await ext.indexer.stats();
 				if (stats) {
 					void vscode.window.showInformationMessage(
 						`Bitrix Assistant: индекс обновлён — классов ${stats.classes}, методов ${stats.methods}, JS-расширений ${stats.jsExtensions}, JS-глобалов ${stats.jsGlobals}`,

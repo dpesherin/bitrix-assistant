@@ -3789,14 +3789,32 @@ mkdirSync(templateDir, { recursive: true });
 const templatePath = path.join(templateDir, 'template.php');
 writeFileSync(templatePath, '<?php\nnew ItemTable();\n');
 const templateUri = pathToFileURL(templatePath).toString();
-const diagnoseRequest = request('workspace/diagnoseAll', { limit: 1, scope: 'local' });
-send(diagnoseRequest);
-const diagnoseResponse = await waitFor((message) => message.id === diagnoseRequest.id);
+
+// Проход идёт порциями: клиент повторяет запрос с scanId, пока не придёт done.
+const diagnoseAll = async (params) => {
+	const chunks = [];
+	let scanId = '';
+	let last;
+	do {
+		const sliceRequest = request('workspace/diagnoseAll', { ...params, scanId });
+		send(sliceRequest);
+		last = (await waitFor((message) => message.id === sliceRequest.id)).result;
+		chunks.push(last);
+		scanId = last?.scanId ?? '';
+	} while (last && !last.done);
+	return { ...last, chunks };
+};
+
+const localDiagnose = await diagnoseAll({ limit: 1, scope: 'local' });
 check(
-	(diagnoseResponse.result?.files ?? 0) > 1,
-	`Проверка проекта: режим local обходит все файлы (${diagnoseResponse.result?.files})`,
+	localDiagnose.files > 1,
+	`Проверка проекта: режим local обходит все файлы (${localDiagnose.files})`,
 );
-check(diagnoseResponse.result?.truncated === false, 'Проверка проекта: в режиме local лимит не применяется');
+check(localDiagnose.truncated === false, 'Проверка проекта: в режиме local лимит не применяется');
+check(
+	localDiagnose.cursor === localDiagnose.total,
+	'Проверка проекта: порции доходят до конца списка файлов',
+);
 const templateDiagnostics = await waitFor(
 	(message) => message.method === 'textDocument/publishDiagnostics' && message.params.uri === templateUri,
 );
@@ -3805,40 +3823,78 @@ check(
 	'Проверка проекта: диагностика файла вне индекса',
 );
 
+// Подсказки не ждут конца проверки: сервер считает одну порцию (~60 мс) и
+// возвращается к очереди запросов. Проверяем на папке с сотней файлов: запрос
+// подсказок, отправленный вместе с первой порцией, должен ответить до конца
+// прохода (при проверке одним запросом он ответил бы после него).
+const manyDir = path.join(site, 'local/diagmany');
+mkdirSync(manyDir, { recursive: true });
+for (let i = 0; i < 4000; i++) {
+	writeFileSync(
+		path.join(manyDir, `case${i}.php`),
+		`<?php\nnamespace Diag\\Case${i};\n\nclass Item${i}\n{\n\tpublic function run(): string\n\t{\n\t\treturn 'x';\n\t}\n}\n`,
+	);
+}
+const hintsUri = await openPhp('during-scan', '<?php\n$leaf = new \\Demo\\Leaf();\n$leaf->');
+const firstSlice = request('workspace/diagnoseAll', {
+	limit: 500,
+	scope: 'local',
+	localFolders: ['diagmany'],
+});
+const hintsDuringScan = request('textDocument/completion', {
+	textDocument: { uri: hintsUri },
+	position: { line: 2, character: 7 },
+});
+send(firstSlice);
+send(hintsDuringScan);
+const hintsAnswer = await waitFor((message) => message.id === hintsDuringScan.id, 15000);
+const hintsAnsweredAt = Date.now();
+check(
+	labels(hintsAnswer.result ?? []).includes('method0'),
+	'Проверка проекта: подсказки во время прохода работают',
+);
+let slice = (await waitFor((message) => message.id === firstSlice.id)).result;
+check(typeof slice?.scanId === 'string' && slice.scanId.length > 0, 'Проверка проекта: порция отдаёт scanId');
+let scanSlices = 1;
+while (slice && !slice.done) {
+	const nextRequest = request('workspace/diagnoseAll', {
+		limit: 500,
+		scope: 'local',
+		localFolders: ['diagmany'],
+		scanId: slice.scanId,
+	});
+	send(nextRequest);
+	slice = (await waitFor((message) => message.id === nextRequest.id)).result;
+	scanSlices++;
+}
+const scanEndedAt = Date.now();
+check(scanSlices > 1, `Проверка проекта: проход разбит на порции (${scanSlices})`);
+check(
+	hintsAnsweredAt < scanEndedAt,
+	'Проверка проекта: подсказки ответили до конца прохода',
+);
+
 // Выбор папок внутри local: обходится только отмеченная папка.
-const scopedRequest = request('workspace/diagnoseAll', {
+const scopedStart = messages.length;
+const scopedDiagnose = await diagnoseAll({
 	limit: 500,
 	scope: 'local',
 	localFolders: ['templates'],
 });
-send(scopedRequest);
-const scopedResponse = await waitFor((message) => message.id === scopedRequest.id);
 check(
-	scopedResponse.result?.files === 1,
-	`Проверка проекта: выбранная папка ограничивает обход (${scopedResponse.result?.files})`,
+	scopedDiagnose.files === 1,
+	`Проверка проекта: выбранная папка ограничивает обход (${scopedDiagnose.files})`,
 );
 const scopedPublished = messages
-	.slice(0, messages.indexOf(scopedResponse))
+	.slice(scopedStart)
 	.some((message) => message.method === 'textDocument/publishDiagnostics' && message.params.uri === templateUri);
 check(scopedPublished, 'Проверка проекта: файл из выбранной папки проверен');
 
 // Несуществующая папка и путь за пределы local ничего не проверяют.
-const ghostRequest = request('workspace/diagnoseAll', {
-	limit: 500,
-	scope: 'local',
-	localFolders: ['ghost'],
-});
-send(ghostRequest);
-const ghostResponse = await waitFor((message) => message.id === ghostRequest.id);
-check(ghostResponse.result?.files === 0, 'Проверка проекта: несуществующая папка — 0 файлов');
-const escapeRequest = request('workspace/diagnoseAll', {
-	limit: 500,
-	scope: 'local',
-	localFolders: ['../bitrix'],
-});
-send(escapeRequest);
-const escapeResponse = await waitFor((message) => message.id === escapeRequest.id);
-check(escapeResponse.result?.files === 0, 'Проверка проекта: путь за пределы local игнорируется');
+const ghostDiagnose = await diagnoseAll({ limit: 500, scope: 'local', localFolders: ['ghost'] });
+check(ghostDiagnose.files === 0, 'Проверка проекта: несуществующая папка — 0 файлов');
+const escapeDiagnose = await diagnoseAll({ limit: 500, scope: 'local', localFolders: ['../bitrix'] });
+check(escapeDiagnose.files === 0, 'Проверка проекта: путь за пределы local игнорируется');
 
 send(request('shutdown', {}));
 

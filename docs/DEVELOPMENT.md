@@ -398,9 +398,19 @@ const key = platformKey(process.platform, process.arch);       // 'darwin-arm64'
 const binary = path.join(extensionPath, 'server/bin', staticBinaryName(key));
 const entry = exists(phar) ? phar : path.join(extensionPath, 'server/src/main.php');
 const launch = exists(binary)
-  ? { command: binary, args: [entry], source: 'static' }
+  ? { command: binary, args: ['-n', entry], source: 'static' }
   : { command: 'php', args: [entry], source: 'system' };
 ```
+
+`-n` у встроенного бинарника обязателен: его модули вкомпилированы, а чужой
+`php.ini` (Laragon, OpenServer, `PHPRC`) подсовывает `extension=`-DLL от другой
+сборки PHP — на Windows это заканчивается падением на старте (код `0xC0000005`)
+и предупреждениями `Module "mbstring" is already loaded`. Явно указанному
+`bitrix.lsp.phpBinary` и `php` из PATH `-n` не добавляется: им php.ini нужен.
+
+`resolveLspLaunches()` возвращает варианты по порядку (настройка → встроенный →
+`bitrix.php.paths` → `php` из PATH), а клиент пробует их, пока сервер не
+стартует: упавший встроенный бинарник не оставляет без подсказок.
 
 `src/lsp/lspClient.ts` передаёт серверу окружение:
 
@@ -430,6 +440,18 @@ Supervisor живёт в `src/lsp/lspClient.ts`: на окно ровно оди
 
 Переключение
 `bitrix.js.enableLibraryCheck` приходит через `workspace/didChangeConfiguration`.
+
+Проверка всего проекта (`workspace/diagnoseAll`) идёт **порциями**:
+
+1. клиент присылает `{limit, scope, localFolders, scanId: ''}` — сервер строит
+   список файлов один раз и отдаёт `{scanId, cursor, total, done, files, diagnostics}`;
+2. клиент повторяет запрос с полученным `scanId`, пока `done` не станет `true`.
+
+Сервер считает одну порцию ~60 мс (`Server::SCAN_SLICE_MS`) и возвращается в цикл
+чтения stdin, поэтому подсказки/hover ждут порцию, а не всю проверку — раньше один
+запрос на 11 тысяч файлов держал очередь две минуты. Перед каждой порцией
+отдаётся отложенная диагностика открытых документов (тот же `flushDiagnostics`),
+а `workspace/cancelDiagnoseAll` забывает проход (отмена в прогрессе).
 
 Сервер не пишет в stdout ничего, кроме JSON-RPC (логи — stderr); `display_errors`
 принудительно направлен в stderr.

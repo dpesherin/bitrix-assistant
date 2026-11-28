@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { generateOrmAnnotation, parseOrmFields } from '../src/features/ormAnnotations';
-import { platformKey, resolveLspLaunch, staticBinaryName } from '../src/lsp/platform';
+import { platformKey, resolveLspLaunch, resolveLspLaunches, staticBinaryName } from '../src/lsp/platform';
 import { updateKeybindings } from '../src/features/hotkeysConfig';
 import { parseLintOutput } from '../src/features/phpLint';
 import { isInsidePhpTag, startsWithPhpTag } from '../src/features/phpContext';
@@ -113,7 +113,9 @@ test('выбор бинарника: настройка > static > system', () =
 	});
 	assert.equal(staticLaunch.source, 'static');
 	assert.equal(staticLaunch.command, '/ext/server/bin/php-darwin-arm64');
-	assert.deepEqual(staticLaunch.args, ['/ext/server/bin/bitrix-lsp.phar']);
+	// Встроенная сборка не должна читать чужой php.ini (Laragon/OpenServer):
+	// иначе на Windows процесс падает на старте и подсказок нет вовсе.
+	assert.deepEqual(staticLaunch.args, ['-n', '/ext/server/bin/bitrix-lsp.phar']);
 
 	const configured = resolveLspLaunch({
 		extensionPath: '/ext',
@@ -124,6 +126,8 @@ test('выбор бинарника: настройка > static > system', () =
 	});
 	assert.equal(configured.source, 'setting');
 	assert.equal(configured.command, '/usr/bin/php');
+	// Явно указанный PHP — обычный, ему php.ini нужен: `-n` только для встроенного.
+	assert.deepEqual(configured.args, ['/ext/server/bin/bitrix-lsp.phar']);
 
 	const fallback = resolveLspLaunch({
 		extensionPath: '/ext',
@@ -134,6 +138,21 @@ test('выбор бинарника: настройка > static > system', () =
 	assert.equal(fallback.source, 'system');
 	assert.equal(fallback.command, 'php');
 	assert.ok(fallback.warning);
+
+	// Порядок вариантов запуска: упавший встроенный бинарник не оставляет без LSP.
+	const launches = resolveLspLaunches({
+		extensionPath: '/ext',
+		phpPaths: { '8.4': '/opt/php84/bin/php' },
+		platform: 'darwin',
+		arch: 'arm64',
+		exists: (p) => existing.has(p) || p === '/opt/php84/bin/php',
+	});
+	assert.deepEqual(
+		launches.map((launch) => launch.source),
+		['static', 'setting', 'system'],
+	);
+	assert.equal(launches[1].command, '/opt/php84/bin/php');
+	assert.equal(launches[2].command, 'php');
 });
 
 test('ORM: поля getMap и doc-блок', () => {
