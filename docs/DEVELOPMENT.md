@@ -744,20 +744,62 @@ server/bin/php-linux-x64 server/bin/bitrix-lsp.phar < /dev/null   # сразу �
 
 ## Публикация в Marketplace
 
-Публикация идёт по платформам: в `.vsix` попадает только бинарник своей платформы,
-поэтому версия публикуется пять раз с одним и тем же номером.
+В `.vsix` едет только бинарник своей платформы, поэтому одна и та же версия
+публикуется пять раз — по одному пакету на платформу. Платформа задаётся
+значением `targets` (это же значение уходит в `vsce --target`); имена те же,
+что у бинарников PHP:
 
-- `.github/workflows/build-php.yml` — собирает статические бинарники PHP,
+| Платформа (`targets`) | Бинарник в пакете (`server/bin/`) | Пакет (`npm run package`) |
+| --- | --- | --- |
+| `darwin-arm64` | `php-darwin-arm64` | `/tmp/bitrix-assistant-darwin-arm64.vsix` |
+| `darwin-x64` | `php-darwin-x64` | `/tmp/bitrix-assistant-darwin-x64.vsix` |
+| `linux-x64` | `php-linux-x64` | `/tmp/bitrix-assistant-linux-x64.vsix` |
+| `linux-arm64` | `php-linux-arm64` | `/tmp/bitrix-assistant-linux-arm64.vsix` |
+| `win32-x64` | `php-win32-x64.exe` | `/tmp/bitrix-assistant-win32-x64.vsix` |
+
+Что делает CI:
+
+- `.github/workflows/build-php.yml` — собирает статические бинарники PHP и
   выгружает их артефактами `static-php-<platform>`. В git они не хранятся
   (`.gitignore`: `server/bin/php-*`, `server/bin/*.phar`).
 - `.github/workflows/publish.yml` — берёт бинарники из последнего успешного
   прогона `build-php.yml`, собирает phar, прогоняет тесты и публикует через
-  Trusted Publishing (`vsce publish --oidc`), без PAT.
+  Trusted Publishing (`vsce publish --oidc`), без PAT. Политика в Marketplace →
+  publisher → Trusted Publishing: owner `dpesherin`, repo `bitrix-assistant`,
+  workflow `publish.yml`, environment `marketplace`.
 
-Если публиковать вручную, нужны уже собранные пакеты
-(`scripts/package-platforms.sh`) и `vsce publish --packagePath <file>`.
-Перед первой публикацией в Marketplace → publisher → Trusted Publishing
-создаётся политика: repository owner/repository/workflow `publish.yml`/environment `marketplace`.
+**Одна платформа за прогон.** Marketplace склеивает быстрые загрузки одной версии
+в один пакет: прогон с пятью платформами закрепляет только первую, остальные vsce
+показывает как «Published», но в галерее их нет. Проверено дважды. Поэтому пять
+запусков по одной платформе:
+
+```bash
+for t in darwin-arm64 darwin-x64 linux-x64 linux-arm64 win32-x64; do
+  gh workflow run publish.yml -f targets="$t" || \
+  curl -s -X POST -H "Authorization: Bearer $GH_TOKEN" \
+    https://api.github.com/repos/dpesherin/bitrix-assistant/actions/workflows/publish.yml/dispatches \
+    -d "{\"ref\":\"main\",\"inputs\":{\"targets\":\"$t\"}}"
+  gh run watch   # дождаться завершения перед следующей платформой
+done
+```
+
+Версию workflow берёт из `package.json`; input `version` переопределяет её вручную.
+
+Проверка, что пакет действительно лёг в галерею, по каждой платформе
+(`filterType: 11` — фильтр по target platform; без него галерея отдаёт только
+один пакет версии):
+
+```bash
+curl -s -X POST https://marketplace.visualstudio.com/_apis/public/gallery/extensionquery \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json;api-version=7.2-preview.1' \
+  -d '{"filters":[{"criteria":[{"filterType":7,"value":"pesherind.bitrix-assistant"},
+      {"filterType":11,"value":"linux-x64"}]}],"flags":403}'
+```
+
+Вручную, без CI: `npm run package` собирает все пять VSIX
+(`scripts/package-platforms.sh`), дальше `npx @vscode/vsce publish --packagePath <file>`
+для каждого файла.
 
 ## Упаковка .vsix
 
@@ -857,34 +899,3 @@ find server/src -name '*.php' -print0 | xargs -0 -n1 php -l
 - Расширение не изменяет файлы само, кроме явных команд (`bitrix.orm.generateAnnotations`)
   и Quick Fix, применяемых пользователем.
 
-## Публикация в Marketplace
-
-Релиз идёт через `.github/workflows/publish.yml` и Trusted Publishing (OIDC, без PAT):
-политика в Marketplace — owner `dpesherin`, repo `bitrix-assistant`, workflow `publish.yml`,
-environment `marketplace`.
-
-**Одна платформа за прогон.** Marketplace склеивает быстрые загрузки одной и той же версии
-в один пакет: прогон с пятью платформами закрепляет только первую, остальные vsce показывает
-как «Published», но в галерее их нет. Проверено дважды. Поэтому:
-
-```bash
-for t in darwin-arm64 darwin-x64 linux-x64 linux-arm64 win32-x64; do
-  gh workflow run publish.yml -f targets="$t" || \
-  curl -s -X POST -H "Authorization: Bearer $GH_TOKEN" \
-    https://api.github.com/repos/dpesherin/bitrix-assistant/actions/workflows/publish.yml/dispatches \
-    -d "{\"ref\":\"main\",\"inputs\":{\"targets\":\"$t\"}}"
-  gh run watch   # дождаться завершения перед следующей платформой
-done
-```
-
-Проверка, что пакет действительно лёг в галерею (по платформе):
-
-```bash
-curl -s -X POST https://marketplace.visualstudio.com/_apis/public/gallery/extensionquery \
-  -H 'Content-Type: application/json' \
-  -H 'Accept: application/json;api-version=7.2-preview.1' \
-  -d '{"filters":[{"criteria":[{"filterType":7,"value":"pesherind.bitrix-assistant"},
-      {"filterType":11,"value":"linux-x64"}]}],"flags":403}'
-```
-
-`filterType: 11` — фильтр по target platform; без него галерея отдаёт только один пакет версии.
