@@ -56,6 +56,12 @@ export class PhpClassCompletionProvider implements vscode.CompletionItemProvider
 			return undefined;
 		}
 		const before = document.lineAt(position).text.slice(0, position.character);
+		// `namespace …` / `use …` — это путь, а не имя класса: подсказки по
+		// вложенным пространствам имён отдаёт LSP. Иначе сюда попадали классы
+		// с вставкой `\FQCN`, что на строке namespace давало двойной слэш.
+		if (/^\s*(?:namespace|use)\s+[\\A-Za-z0-9_]*$/.test(before)) {
+			return undefined;
+		}
 		const match = TOKEN_RE.exec(before);
 		if (!match) {
 			return undefined;
@@ -89,12 +95,12 @@ export class PhpClassCompletionProvider implements vscode.CompletionItemProvider
 		// слэша набрано пространство имён (`\Bitrix\Main\Lo`), фильтр по
 		// `namespace = ''` отсекал бы всё.
 		const globalOnly = leadingSlash && !bare.includes('\\');
-		const rows = await this.indexer.completionClasses(bare, globalOnly, 50);
+		const info = this.readImports(document);
+		const rows = await this.indexer.completionClasses(bare, globalOnly, 50, info.namespace);
 		if (rows.length === 0) {
 			return undefined;
 		}
 
-		const info = this.readImports(document);
 		const range = new vscode.Range(position.line, startChar, position.line, position.character);
 		const items: vscode.CompletionItem[] = [];
 		// Класс может встретиться дважды (ядро и local/modified_core_files):

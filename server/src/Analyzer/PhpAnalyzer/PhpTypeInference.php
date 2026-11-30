@@ -202,8 +202,9 @@ final class PhpTypeInference
 	}
 
 	/**
-	 * Тип свойства из `@var` прямо в документе — фолбэк, когда файл ещё не в индексе
-	 * (несохранённый класс, только что добавленное свойство).
+	 * Тип свойства прямо из документа — фолбэк, когда файл ещё не в индексе
+	 * (несохранённый класс, только что добавленное свойство). Поддерживаются
+	 * и `@var`, и нативная типизация PHP 7.4+ (`private ParkxProvider $provider;`).
 	 */
 	private function documentPropertyType(PhpDocumentContext $context, string $name): ?string
 	{
@@ -212,14 +213,23 @@ final class PhpTypeInference
 		if (preg_match_all($pattern, $text, $matches, PREG_OFFSET_CAPTURE) === false) {
 			return null;
 		}
+		$nativePattern = '/(?:(?:public|protected|private|static|readonly|var)\s+)+'
+			. '([?\\\\A-Za-z_][^\s=;,()]*)\s+\$' . preg_quote($name, '/') . '\s*(?:=[^;]*)?;/';
 		foreach ($matches[0] as $match) {
 			$before = substr($text, max(0, $match[1] - 400), min(400, $match[1]));
-			if (preg_match_all('/@var\s+([^\n*]+)/', $before, $vars) === false || $vars[1] === []) {
-				continue;
+			if (preg_match_all('/@var\s+([^\n*]+)/', $before, $vars) !== false && $vars[1] !== []) {
+				$type = self::annotationType('@var ' . end($vars[1]), 'var');
+				if ($type !== null) {
+					return $type;
+				}
 			}
-			$type = self::annotationType('@var ' . end($vars[1]), 'var');
-			if ($type !== null) {
-				return $type;
+			$window = substr(
+				$context->masked(),
+				max(0, $match[1] - 400),
+				400 + strlen($name) + 2,
+			);
+			if (preg_match($nativePattern, $window, $native) === 1) {
+				return trim($native[1]);
 			}
 		}
 		return null;
@@ -514,11 +524,21 @@ final class PhpTypeInference
 				? [($context->classAt($offset)['fqcn'] ?? '')]
 				: $this->variableCandidates($context, '$' . $propertyMatch[1], $offset, $depth + 1);
 			$result = [];
+			$documentClass = ltrim((string) ($context->classAt($offset)['fqcn'] ?? ''), '\\');
 			foreach (array_filter($receivers) as $receiver) {
-				$property = $this->repository->findPropertyInHierarchy((string) $receiver, $propertyMatch[2]);
-				if ($property !== null) {
-					$owner = trim((string) ($property['class_fqcn'] ?? (string) $receiver));
-					$result = array_merge($result, $this->typeCandidatesFor((string) ($property['type'] ?? ''), $owner, $context));
+				$receiver = ltrim((string) $receiver, '\\');
+				$property = $this->repository->findPropertyInHierarchy($receiver, $propertyMatch[2]);
+				$type = $property !== null ? trim((string) ($property['type'] ?? '')) : '';
+				$owner = $property !== null
+					? trim((string) ($property['class_fqcn'] ?? $receiver))
+					: $receiver;
+				// Класс ещё не в индексе (файл только что создан/изменён):
+				// тип нативного свойства берём из текста документа.
+				if ($type === '' && $documentClass !== '' && strcasecmp($owner, $documentClass) === 0) {
+					$type = (string) $this->documentPropertyType($context, $propertyMatch[2]);
+				}
+				if ($type !== '') {
+					$result = array_merge($result, $this->typeCandidatesFor($type, $owner, $context));
 				}
 			}
 			return array_values(array_unique($result));

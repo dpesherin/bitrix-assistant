@@ -280,11 +280,19 @@ export class BitrixIndexer implements vscode.Disposable {
 		return next;
 	}
 
-	/** Кандидаты классов для completion в VS Code (без LSP). */
+	/**
+	 * Кандидаты классов для completion в VS Code (без LSP).
+	 *
+	 * `namespace` — namespace текущего файла: классы того же корневого
+	 * пространства имён (`Master\Parkx\…`) идут первыми. Иначе на `Status`
+	 * пятидесятиместный лимит занимали классы ядра, а `Master\Parkx\Enum\StatusEnum`
+	 * не показывался, пока не наберёшь почти всё имя (`StatusE`).
+	 */
 	async completionClasses(
 		prefix: string,
 		globalOnly: boolean,
 		limit = 50,
+		namespace = '',
 	): Promise<ClassCompletionRow[]> {
 		const db = await this.ensureOpen();
 		if (!db) {
@@ -292,15 +300,31 @@ export class BitrixIndexer implements vscode.Disposable {
 		}
 		const escaped = prefix.replace(/[\\%_]/g, '\\$&');
 		const like = `${escaped}%`;
-		const sql = globalOnly
-			? 'SELECT fqcn, name, namespace, module, file, line, doc FROM classes '
+		if (globalOnly) {
+			const sql = 'SELECT fqcn, name, namespace, module, file, line, doc FROM classes '
 				+ "WHERE name LIKE ? ESCAPE '\\' AND (namespace IS NULL OR namespace = '') "
-				+ 'ORDER BY LENGTH(fqcn) ASC, fqcn ASC LIMIT ?'
-			: 'SELECT fqcn, name, namespace, module, file, line, doc FROM classes '
-				+ "WHERE (fqcn LIKE ? ESCAPE '\\' OR name LIKE ? ESCAPE '\\') "
-				+ "ORDER BY (fqcn LIKE 'Bitrix%') DESC, LENGTH(fqcn) ASC, fqcn ASC LIMIT ?";
-		const params = globalOnly ? [like, limit] : [like, like, limit];
-		return db.all<ClassCompletionRow>(sql, ...params);
+				+ 'ORDER BY LENGTH(fqcn) ASC, fqcn ASC LIMIT ?';
+			return db.all<ClassCompletionRow>(sql, like, limit);
+		}
+		// Корень пространства имён текущего файла: `Master\Parkx` для
+		// `Master\Parkx\Enum`. Двух сегментов хватает, чтобы отделить проект
+		// от ядра, и не привязать всё к одному глубокому namespace.
+		// Сравниваем через instr, а не LIKE: `\` — не escape-символ SQLite,
+		// зато `_` в именах namespace был бы wildcard-ом.
+		const root = namespace
+			.split('\\')
+			.filter((segment) => segment !== '')
+			.slice(0, 2)
+			.join('\\');
+		const rootPrefix = root === '' ? '' : `${root}\\`;
+		const sql = 'SELECT fqcn, name, namespace, module, file, line, doc FROM classes '
+			+ "WHERE (fqcn LIKE ? ESCAPE '\\' OR name LIKE ? ESCAPE '\\') "
+			+ 'ORDER BY '
+			+ '(CASE WHEN ? <> \'\' AND instr(fqcn, ?) = 1 THEN 0 ELSE 1 END) ASC, '
+			+ '(CASE WHEN namespace = ? THEN 0 ELSE 1 END) ASC, '
+			+ "(fqcn LIKE 'Bitrix%') DESC, "
+			+ 'LENGTH(fqcn) ASC, fqcn ASC LIMIT ?';
+		return db.all<ClassCompletionRow>(sql, like, like, root, rootPrefix, namespace, limit);
 	}
 
 	/** Классы с точным коротким именем — для Quick Fix авто-импорта. */
@@ -468,15 +492,20 @@ export class BitrixIndexer implements vscode.Disposable {
 					return false;
 				}
 				const writer = new IndexWriter(db, (message) => log().debug(message));
-				if (file.endsWith('config.php')) {
-					writer.writeConfigFile(file);
-				} else if (file.endsWith('.js') || file.endsWith('.d.ts')) {
+				if (file.endsWith('.js') || file.endsWith('.d.ts')) {
 					if (file.endsWith('.min.js')) {
 						return false;
 					}
 					writer.writeJsFile(file, writer.loadExtensionFileMap().get(IndexWriter.jsFileKey(file)));
 				} else if (file.endsWith('.php')) {
+					// `config.php` — это не только конфиг JS-расширения: в модулях
+					// (`lib/util/config.php`) это обычный PHP-файл с классом. Раньше
+					// такой файл после сохранения писался только как конфиг, и его
+					// классы не попадали в индекс.
 					writer.writePhpFile(file);
+					if (path.basename(file) === 'config.php' && /[/\\]js[/\\]/.test(file)) {
+						writer.writeConfigFile(file);
+					}
 				} else {
 					return false;
 				}

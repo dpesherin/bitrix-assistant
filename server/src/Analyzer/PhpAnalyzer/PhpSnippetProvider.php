@@ -41,6 +41,10 @@ final class PhpSnippetProvider
 		'catch' => "catch (\\\\Throwable \$\${1:e}) {\n\t\$0\n}",
 		'finally' => "finally {\n\t\$0\n}",
 		'function' => "function \${1:name}(\${2}) {\n\t\$0\n}",
+		// Объявление пространства имён и импорт: на `namespace`/`use` раньше
+		// не было вообще ничего — ни слова, ни заготовки.
+		'namespace' => "namespace \${1:Vendor\\\\Module};\n\n\$0",
+		'use' => "use \${1:Vendor\\\\Module\\\\Class};\n\n\$0",
 		// Управляющие инструкции: `break`/`continue` — готовые с `;`, `return`
 		// оставляет курсор перед `;`, чтобы сразу набрать выражение.
 		'return' => 'return $0;',

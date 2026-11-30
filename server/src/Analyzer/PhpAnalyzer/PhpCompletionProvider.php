@@ -77,6 +77,17 @@ final class PhpCompletionProvider
 			return $declarations;
 		}
 
+		// `namespace Foo\Bar` / `use Foo\Bar` — подсказки по вложенным
+		// пространствам имён и классам. Раньше эта позиция попадала в общую
+		// ветку, которая явно исключала слова `namespace`/`use`, и не было
+		// ничего до тех пор, пока не наберёшь имя класса целиком.
+		if (preg_match('/(?:^|[\n;{}>])\s*(namespace|use)\s+([\\\\A-Za-z0-9_]*)$/i', $before, $nsMatch) === 1) {
+			$nsItems = $this->namespaceItems($document, $offset, strtolower($nsMatch[1]), $nsMatch[2]);
+			if ($nsItems !== []) {
+				return $nsItems;
+			}
+		}
+
 		// Встроенные типы PHP в позиции типа: `function f(): str`, `f(str`,
 		// `public ?arr`, `string|arr`. Окно больше обычного: сигнатура может
 		// занимать несколько строк.
@@ -252,6 +263,86 @@ final class PhpCompletionProvider
 				'insertTextFormat' => 2,
 				'documentation' => ['kind' => 'markdown', 'value' => $variant['doc']],
 			];
+		}
+		return $items;
+	}
+
+	/**
+	 * Подсказки в объявлении namespace и в use: вложенные пространства имён,
+	 * а для use — ещё и классы. Раньше на `namespace ` и `use ` не было
+	 * ничего: общая ветка явно исключала эти слова.
+	 *
+	 * @return array<int, array<string, mixed>>
+	 */
+	private function namespaceItems(TextDocument $document, int $offset, string $keyword, string $prefix): array
+	{
+		$leading = str_starts_with($prefix, '\\');
+		$bare = ltrim($prefix, '\\');
+		$lead = $leading ? '\\' : '';
+		$range = $document->range($offset - strlen($prefix), $offset);
+		$items = [];
+		$seen = [];
+		$add = function (string $full, int $kind, string $detail, string $sort) use (&$items, &$seen, $lead, $range): void {
+			$full = trim($full, '\\');
+			if ($full === '') {
+				return;
+			}
+			$key = strtolower($full);
+			if (isset($seen[$key])) {
+				return;
+			}
+			$seen[$key] = true;
+			$insert = $lead . $full;
+			$items[] = [
+				'label' => $full,
+				'kind' => $kind,
+				'detail' => $detail,
+				'filterText' => $insert,
+				'sortText' => $sort . '_' . strtolower($full),
+				'textEdit' => ['range' => $range, 'newText' => $insert],
+				'documentation' => [
+					'kind' => 'markdown',
+					'value' => ($kind === 9 ? '**namespace** `' : '**класс** `') . $full . '`',
+				],
+			];
+		};
+
+		$namespaces = [];
+		if ($bare === '') {
+			foreach ($this->repository->namespaceRoots(100) as $row) {
+				$root = ltrim((string) ($row['namespace'] ?? ''), '\\');
+				if ($root !== '') {
+					$namespaces[$root] = true;
+				}
+			}
+		} else {
+			foreach ($this->repository->namespacesByPrefix($bare, 100) as $row) {
+				$namespace = ltrim((string) ($row['namespace'] ?? ''), '\\');
+				if ($namespace === '' || stripos($namespace, $bare) !== 0) {
+					continue;
+				}
+				// Показываем каждый уровень вложенности, а не только полный
+				// namespace: набрав `Master\`, получаем и `Master\Parkx`,
+				// и `Master\Parkx\Models`, и `Master\Parkx\Models\Traits`.
+				$accumulated = '';
+				foreach (explode('\\', $namespace) as $segment) {
+					$accumulated = $accumulated === '' ? $segment : $accumulated . '\\' . $segment;
+					if (strlen($accumulated) > strlen($bare) && stripos($accumulated, $bare) === 0) {
+						$namespaces[$accumulated] = true;
+					}
+				}
+			}
+		}
+		$namespaces = array_keys($namespaces);
+		sort($namespaces, SORT_NATURAL | SORT_FLAG_CASE);
+		foreach (array_slice($namespaces, 0, 100) as $namespace) {
+			$add((string) $namespace, 9, 'namespace', '0');
+		}
+
+		if ($keyword === 'use' && $bare !== '') {
+			foreach ($this->repository->classesByPrefix($bare, 100) as $row) {
+				$add(ltrim((string) ($row['fqcn'] ?? ''), '\\'), 7, 'класс', '1');
+			}
 		}
 		return $items;
 	}
@@ -615,6 +706,28 @@ final class PhpCompletionProvider
 	): array {
 		$range = $document->range($offset - strlen($partial), $offset);
 		$items = [];
+		// Свойства из текста документа: без индекса `$this->pro` показывал
+		// только методы, хотя `private ParkxProvider $provider;` уже написано.
+		foreach ((array) ($class['properties'] ?? []) as $property) {
+			$propertyName = (string) ($property['name'] ?? '');
+			if ($propertyName === '') {
+				continue;
+			}
+			$propertyType = trim((string) ($property['type'] ?? ''));
+			$items[] = [
+				'label' => $propertyName,
+				'kind' => 5, // Field
+				'detail' => $propertyType !== '' ? $propertyType . ' $' . $propertyName : 'свойство этого класса',
+				'filterText' => $propertyName,
+				'sortText' => '0_' . strtolower($propertyName),
+				'textEdit' => ['range' => $range, 'newText' => $propertyName],
+				'documentation' => self::documentation(
+					($propertyType !== '' ? $propertyType . ' ' : '') . '$' . $propertyName,
+					'Объявление в этом файле.',
+					[],
+				),
+			];
+		}
 		foreach ((array) ($class['methods'] ?? []) as $method) {
 			$methodName = (string) ($method['name'] ?? '');
 			if ($methodName === '' || str_starts_with($methodName, '__')) {
@@ -631,7 +744,7 @@ final class PhpCompletionProvider
 				'detail' => 'метод этого класса',
 				'labelDetails' => ['detail' => self::signatureDetail($signature)],
 				'filterText' => $methodName,
-				'sortText' => '0_' . strtolower($methodName),
+				'sortText' => '1_' . strtolower($methodName),
 				'textEdit' => ['range' => $range, 'newText' => $methodName . '($0)'],
 				'insertTextFormat' => 2,
 				'documentation' => self::documentation(

@@ -180,6 +180,32 @@ insertGlobal(
 	'@return array{CHAIN_KEY: string}',
 );
 insertGlobal('INSERT INTO params (component, name, type, is_required) VALUES (?,?,?,?)', 'comp', 'DECLARED', 'STRING', 0);
+// Класс-провайдер и сервис с нативной типизацией свойства: проверяем, что
+// `$this->provider->` резолвится, даже если сам класс сервиса ещё не в индексе.
+const parkxProviderFile = path.join(site, 'local/modules/master.parkx/lib/provider/parkxprovider.php');
+insertGlobal(
+	'INSERT INTO classes (fqcn, name, namespace, kind, module, file, line) VALUES (?,?,?,?,?,?,?)',
+	'Master\\Parkx\\Provider\\ParkxProvider',
+	'ParkxProvider',
+	'Master\\Parkx\\Provider',
+	'class',
+	'master.parkx',
+	parkxProviderFile,
+	3,
+);
+insertGlobal(
+	'INSERT INTO methods (class_fqcn, name, signature, return_type, params_json, is_static, visibility, file, line, doc) VALUES (?,?,?,?,?,?,?,?,?,?)',
+	'Master\\Parkx\\Provider\\ParkxProvider',
+	'getParkingInfo',
+	'getParkingInfo(): array',
+	'array',
+	'[]',
+	0,
+	'public',
+	parkxProviderFile,
+	9,
+	'Информация о парковке.',
+);
 insertGlobal(
 	'INSERT INTO classes (fqcn, name, namespace, kind, module, file, line, deprecated) VALUES (?,?,?,?,?,?,?,?)',
 	'Vendor\\Legacy\\Old',
@@ -3895,6 +3921,61 @@ const ghostDiagnose = await diagnoseAll({ limit: 500, scope: 'local', localFolde
 check(ghostDiagnose.files === 0, 'Проверка проекта: несуществующая папка — 0 файлов');
 const escapeDiagnose = await diagnoseAll({ limit: 500, scope: 'local', localFolders: ['../bitrix'] });
 check(escapeDiagnose.files === 0, 'Проверка проекта: путь за пределы local игнорируется');
+
+// Подсказки по вложенным namespace: на `namespace Vendor\De` должен быть
+// виден `Vendor\Demo` (раньше эта позиция не давала ничего).
+const nsText = '<?php\nnamespace Vendor\\De;\n';
+const nsUri = pathToFileURL(path.join(site, 'local/php_interface/ns-demo.php')).toString();
+send({
+	jsonrpc: '2.0',
+	method: 'textDocument/didOpen',
+	params: { textDocument: { uri: nsUri, languageId: 'php', version: 1, text: nsText } },
+});
+await waitFor((message) => message.method === 'textDocument/publishDiagnostics' && message.params.uri === nsUri);
+const nsRequest = request('textDocument/completion', {
+	textDocument: { uri: nsUri },
+	position: positionAt(nsText, nsText.indexOf('Vendor\\De') + 'Vendor\\De'.length),
+});
+send(nsRequest);
+const nsCompletion = await waitFor((message) => message.id === nsRequest.id);
+check(
+	Array.isArray(nsCompletion.result) &&
+		nsCompletion.result.some((item) => String(item.label).startsWith('Vendor\\Demo')),
+	'PHP: completion namespace → вложенный Vendor\\Demo',
+);
+
+// Нативная типизация свойства: `$this->provider->` резолвится по тексту
+// документа, пока сам класс сервиса не попал в индекс.
+const typedText = [
+	'<?php',
+	'namespace Master\\Parkx\\Service;',
+	'use Master\\Parkx\\Provider\\ParkxProvider;',
+	'',
+	'class SenderService',
+	'{',
+	'    private ParkxProvider $provider;',
+	'    public function go() { $this->provider-> }',
+	'}',
+	'',
+].join('\n');
+const typedUri = pathToFileURL(path.join(site, 'local/php_interface/typed-property.php')).toString();
+send({
+	jsonrpc: '2.0',
+	method: 'textDocument/didOpen',
+	params: { textDocument: { uri: typedUri, languageId: 'php', version: 1, text: typedText } },
+});
+await waitFor((message) => message.method === 'textDocument/publishDiagnostics' && message.params.uri === typedUri);
+const typedRequest = request('textDocument/completion', {
+	textDocument: { uri: typedUri },
+	position: positionAt(typedText, typedText.indexOf('$this->provider->') + '$this->provider->'.length),
+});
+send(typedRequest);
+const typedCompletion = await waitFor((message) => message.id === typedRequest.id);
+check(
+	Array.isArray(typedCompletion.result) &&
+		typedCompletion.result.some((item) => item.label === 'getParkingInfo'),
+	'PHP: completion $this->provider-> по нативному типу свойства',
+);
 
 send(request('shutdown', {}));
 

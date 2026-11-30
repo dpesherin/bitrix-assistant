@@ -438,6 +438,39 @@ final class Repository
 	}
 
 	/**
+	 * Пространства имён по префиксу — для подсказок в `namespace …` и `use …`.
+	 *
+	 * @return array<int, array<string, mixed>>
+	 */
+	public function namespacesByPrefix(string $prefix, int $limit = 100): array
+	{
+		$prefix = ltrim($prefix, '\\');
+		return $this->rows(
+			'SELECT DISTINCT namespace FROM classes '
+			. "WHERE namespace IS NOT NULL AND namespace <> '' AND namespace LIKE ? ESCAPE '\\' "
+			. 'ORDER BY namespace ASC LIMIT ?',
+			[self::likePrefix($prefix), $limit],
+		);
+	}
+
+	/**
+	 * Корневые сегменты пространств имён (`Bitrix`, `Master`, `Vendor`) — для
+	 * подсказки сразу после `namespace `, когда ещё ничего не набрано.
+	 *
+	 * @return array<int, array<string, mixed>>
+	 */
+	public function namespaceRoots(int $limit = 100): array
+	{
+		return $this->rows(
+			'SELECT DISTINCT CASE WHEN instr(namespace, \'\\\') > 0 '
+			. 'THEN substr(namespace, 1, instr(namespace, \'\\\') - 1) ELSE namespace END AS namespace '
+			. 'FROM classes WHERE namespace IS NOT NULL AND namespace <> \'\' '
+			. 'ORDER BY namespace ASC LIMIT ?',
+			[$limit],
+		);
+	}
+
+	/**
 	 * @return array<int, array<string, mixed>>
 	 */
 	public function methodsForClass(string $fqcn): array

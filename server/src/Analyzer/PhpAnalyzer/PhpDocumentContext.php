@@ -14,7 +14,7 @@ use BitrixLsp\Support\TextDocument;
  */
 final class PhpDocumentContext
 {
-	/** @var array<int, array{name: string, fqcn: string, namespace: string, extends: ?string, start: int, end: int, methods: array<int, array{name: string, start: int, end: int, params: array<string, string>}>}> */
+	/** @var array<int, array{name: string, kind: string, fqcn: string, namespace: string, extends: ?string, start: int, end: int, methods: array<int, array{name: string, start: int, end: int, params: array<string, string>}>, properties: array<int, array{name: string, type: string}>}> */
 	private array $classes = [];
 	/** @var array<string, string> */
 	private array $uses = [];
@@ -346,6 +346,7 @@ final class PhpDocumentContext
 			}
 			$fqcn = $this->namespace !== '' ? $this->namespace . '\\' . $name : $name;
 			$methods = $this->parseMethods($bodyOpen, $bodyClose);
+			$properties = $this->parseProperties($bodyOpen, $bodyClose);
 			$this->classes[] = [
 				'name' => $name,
 				'kind' => $match[1][0],
@@ -355,8 +356,30 @@ final class PhpDocumentContext
 				'start' => $match[0][1],
 				'end' => $bodyClose,
 				'methods' => $methods,
+				'properties' => $properties,
 			];
 		}
+	}
+
+	/**
+	 * Свойства класса из текста документа (нативная типизация PHP 7.4+):
+	 * `private ParkxProvider $provider;`. Нужны, пока файл ещё не в индексе.
+	 *
+	 * @return array<int, array{name: string, type: string}>
+	 */
+	private function parseProperties(int $bodyOpen, int $bodyClose): array
+	{
+		$properties = [];
+		$body = substr($this->masked, $bodyOpen, max(0, $bodyClose - $bodyOpen));
+		$pattern = '/(?:(?:public|protected|private|static|readonly|var)\s+)+'
+			. '([?\\\\A-Za-z_][^\s=;,()]*)\s+\$([A-Za-z_][A-Za-z0-9_]*)\s*(?:=[^;]*)?;/';
+		if (preg_match_all($pattern, $body, $matches, PREG_SET_ORDER) === false) {
+			return [];
+		}
+		foreach ($matches as $match) {
+			$properties[] = ['name' => (string) $match[2], 'type' => trim((string) $match[1])];
+		}
+		return $properties;
 	}
 
 	/**
