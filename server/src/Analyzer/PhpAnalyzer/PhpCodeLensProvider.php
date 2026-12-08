@@ -11,7 +11,8 @@ use BitrixLsp\Support\TextDocument;
 /**
  * CodeLens над объявлениями PHP:
  * — «N наследников» над классом/интерфейсом,
- * — «N переопределений» над методом интерфейса или базового класса.
+ * — «N переопределений» над методом интерфейса или базового класса,
+ * — «переопределяет Предок::метод()» над самим переопределением.
  *
  * Клик открывает стандартный список ссылок VS Code (`editor.action.showReferences`),
  * поэтому отдельных команд в расширении не требуется.
@@ -53,10 +54,8 @@ final class PhpCodeLensProvider
 					$descendants,
 				);
 			}
-			if ($descendants === []) {
-				continue;
-			}
 			$methods = $this->repository->methodsForClass($fqcn);
+			$ancestorMethods = $this->ancestorMethods($fqcn);
 			foreach ($methods as $method) {
 				$methodLine = max(0, (int) ($method['line'] ?? 1) - 1);
 				if ($methodLine < $from || $methodLine > $to) {
@@ -64,6 +63,21 @@ final class PhpCodeLensProvider
 				}
 				$name = (string) ($method['name'] ?? '');
 				if ($name === '') {
+					continue;
+				}
+				// Метод переопределяет предка: над объявлением пишем, чей это
+				// метод, и по клику открываем его объявление.
+				$inherited = $ancestorMethods[strtolower($name)] ?? null;
+				$owner = $inherited !== null ? $this->shortName((string) ($inherited['class_fqcn'] ?? '')) : '';
+				if ($inherited !== null && $owner !== '' && (int) ($method['line'] ?? 0) > 0) {
+					$lenses[] = $this->lens(
+						$document,
+						$methodLine,
+						'переопределяет ' . $owner . '::' . $name . '()',
+						[$inherited],
+					);
+				}
+				if ($descendants === []) {
 					continue;
 				}
 				$overrides = [];
@@ -85,6 +99,34 @@ final class PhpCodeLensProvider
 			}
 		}
 		return $lenses;
+	}
+
+	/**
+	 * Методы прямых предков (extends + implements) по имени в нижнем регистре.
+	 * Позволяют пометить объявление как переопределение.
+	 *
+	 * @return array<string, array<string, mixed>>
+	 */
+	private function ancestorMethods(string $fqcn): array
+	{
+		$methods = [];
+		foreach ($this->repository->directAncestorsOf($fqcn) as $ancestor) {
+			foreach ($this->repository->methodsForClassWithParents($ancestor) as $name => $method) {
+				$key = strtolower((string) $name);
+				if (!isset($methods[$key])) {
+					$methods[$key] = $method;
+				}
+			}
+		}
+		return $methods;
+	}
+
+	/** Короткое имя класса из FQCN: `Bitrix\\Main\\DataManager` → `DataManager`. */
+	private function shortName(string $fqcn): string
+	{
+		$fqcn = ltrim($fqcn, '\\');
+		$position = strrpos($fqcn, '\\');
+		return $position === false ? $fqcn : substr($fqcn, $position + 1);
 	}
 
 	/**

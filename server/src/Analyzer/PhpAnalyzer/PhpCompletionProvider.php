@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace BitrixLsp\Analyzer\PhpAnalyzer;
 
+use BitrixLsp\Config;
 use BitrixLsp\Index\Repository;
 use BitrixLsp\Support\DocBlock;
 use BitrixLsp\Support\HoverColor;
@@ -13,7 +14,7 @@ use BitrixLsp\Support\TextDocument;
 
 /**
  * Автодополнение PHP: FQCN, методы класса (`::`, `$this->`, `$var->`),
- * ключи `$arParams` компонента.
+ * ключи `$arParams` компонента и переопределения методов предка.
  */
 final class PhpCompletionProvider
 {
@@ -43,11 +44,20 @@ final class PhpCompletionProvider
 		'__clone',
 		'__debugInfo',
 	];
+
+	/** Слова в теле класса, по которым нельзя начинать переопределение метода. */
+	private const NON_METHOD_WORDS = [
+		'use', 'namespace', 'const', 'case', 'public', 'protected', 'private',
+		'static', 'abstract', 'final', 'readonly', 'function', 'class',
+		'interface', 'trait', 'enum',
+	];
+
 	public function __construct(
 		private readonly Repository $repository,
 		private readonly PhpTypeInference $inference,
 		private readonly PhpSnippetProvider $snippets = new PhpSnippetProvider(),
 		private readonly PhpTypeCompletion $types = new PhpTypeCompletion(),
+		private readonly ?Config $config = null,
 	) {
 	}
 
@@ -75,6 +85,12 @@ final class PhpCompletionProvider
 		$declarations = $this->declarationItems($document, $offset, $before);
 		if ($declarations !== []) {
 			return $declarations;
+		}
+
+		// Имя метода в теле класса: готовая сигнатура из предка (переопределение).
+		$overrides = $this->overrideMethodItems($document, $offset, $before);
+		if ($overrides !== []) {
+			return $overrides;
 		}
 
 		// `namespace Foo\Bar` / `use Foo\Bar` — подсказки по вложенным
@@ -458,6 +474,179 @@ final class PhpCompletionProvider
 	{
 		$open = strpos($signature, '(');
 		return $open === false ? '' : trim(substr($signature, $open));
+	}
+
+	/**
+	 * Переопределение метода предка: по имени в теле класса подставляется
+	 * готовая сигнатура как у родителя или интерфейса (видимость, static,
+	 * параметры, возвращаемый тип) и тело с курсором. Для PHP 8.3+ — с
+	 * `#[\Override]`.
+	 *
+	 * Работает и для ещё не сохранённого файла: предки берутся из текста
+	 * документа (`extends`/`implements`), а методы — из индекса.
+	 *
+	 * @return array<int, array<string, mixed>>
+	 */
+	private function overrideMethodItems(TextDocument $document, int $offset, string $before): array
+	{
+		// Набираемое имя метода и текст до него (для проверки «начало инструкции»).
+		if (preg_match('/(?<![\w$>:\\\\])([A-Za-z_][A-Za-z0-9_]*)$/', $before, $matches) === 1) {
+			$prefix = $matches[1];
+			$prior = substr($before, 0, strlen($before) - strlen($prefix));
+			// `use Trait;`, `const`, модификаторы — не имя объявляемого метода.
+			if (in_array(strtolower($prefix), self::NON_METHOD_WORDS, true)) {
+				return [];
+			}
+		} elseif (preg_match('/[;{}]\s*$/', $before) === 1) {
+			// Ctrl+Space в пустой строке класса: показываем все переопределения.
+			$prefix = '';
+			$prior = $before;
+		} else {
+			return [];
+		}
+		if (!$this->atStatementStart($prior)) {
+			return [];
+		}
+
+		$context = PhpDocumentContext::create($document);
+		$class = $context->classAt($offset);
+		if ($class === null || $context->isInMethodBody($offset)) {
+			return [];
+		}
+		$ancestors = $this->overrideAncestors($context, $class);
+		if ($ancestors === []) {
+			return [];
+		}
+
+		// Уже объявленные в этом классе методы (по тексту документа) не предлагаем.
+		$declared = [];
+		foreach ((array) ($class['methods'] ?? []) as $method) {
+			$name = strtolower((string) ($method['name'] ?? ''));
+			if ($name !== '') {
+				$declared[$name] = true;
+			}
+		}
+
+		$range = $document->range($offset - strlen($prefix), $offset);
+		$attribute = $this->overrideAttributeEnabled() ? "#[\\Override]\n" : '';
+		$prefixLower = strtolower($prefix);
+		$items = [];
+		// Методы прямых предков: родитель важнее интерфейсов.
+		$parentMethods = [];
+		foreach ($ancestors as $ancestor) {
+			foreach ($this->repository->methodsForClassWithParents($ancestor) as $name => $method) {
+				if (!isset($parentMethods[$name])) {
+					$parentMethods[$name] = $method;
+				}
+			}
+		}
+		foreach ($parentMethods as $method) {
+			$name = (string) ($method['name'] ?? '');
+			$lower = strtolower($name);
+			// Магические методы (включая `__construct`) отдаёт отдельная ветка.
+			if ($name === '' || str_starts_with($name, '__') || isset($declared[$lower])) {
+				continue;
+			}
+			if ((string) ($method['visibility'] ?? 'public') === 'private') {
+				continue;
+			}
+			if ($prefixLower !== '' && !str_starts_with($lower, $prefixLower)) {
+				continue;
+			}
+			$declaredIn = ltrim((string) ($method['class_fqcn'] ?? $ancestors[0]), '\\');
+			$signature = self::methodSignature($method);
+			$visibility = (string) ($method['visibility'] ?? 'public');
+			$declaration = $visibility
+				. ((int) ($method['is_static'] ?? 0) === 1 ? ' static' : '')
+				. ' function ' . $signature;
+			$items[] = [
+				'label' => $name,
+				'kind' => 2, // Method
+				'detail' => 'переопределение · ' . $declaredIn,
+				'labelDetails' => ['detail' => self::signatureDetail($signature)],
+				'filterText' => $name,
+				'sortText' => '0_' . $lower,
+				'textEdit' => [
+					'range' => $range,
+					'newText' => $attribute . $declaration . "\n{\n\t\$0\n}",
+				],
+				'insertTextFormat' => 2,
+				'documentation' => self::documentation(
+					$declaration,
+					'Переопределение: сигнатура скопирована у ' . $declaredIn . '.',
+					['Класс' => $declaredIn],
+					$method['file'] ?? null,
+					isset($method['line']) ? (int) $method['line'] : null,
+				),
+			];
+		}
+		return $items;
+	}
+
+	/**
+	 * Предки, методы которых можно переопределить: родитель и реализуемые
+	 * интерфейсы. Для класса из индекса — его прямые предки; для ещё не
+	 * сохранённого — из текста документа с разрешением через `use`.
+	 *
+	 * @param array<string, mixed> $class
+	 * @return array<int, string>
+	 */
+	private function overrideAncestors(PhpDocumentContext $context, array $class): array
+	{
+		$fqcn = ltrim((string) ($class['fqcn'] ?? ''), '\\');
+		if ($fqcn !== '' && $this->repository->classByName($fqcn) !== null) {
+			return $this->repository->directAncestorsOf($fqcn);
+		}
+		$names = [];
+		$extends = $class['extends'] ?? null;
+		if (is_string($extends) && $extends !== '') {
+			$names[] = $extends;
+		}
+		foreach ((array) ($class['implements'] ?? []) as $implemented) {
+			if (is_string($implemented) && $implemented !== '') {
+				$names[] = $implemented;
+			}
+		}
+		$resolved = [];
+		foreach ($names as $name) {
+			foreach ($context->classCandidates($name) as $candidate) {
+				if ($this->repository->classByName($candidate) !== null) {
+					$resolved[] = $candidate;
+					break;
+				}
+			}
+		}
+		return array_values(array_unique($resolved));
+	}
+
+	/**
+	 * Сигнатура метода из индекса; возвращаемый тип дополняется, если в
+	 * сохранённой строке его не было (старые записи индекса).
+	 *
+	 * @param array<string, mixed> $method
+	 */
+	private static function methodSignature(array $method): string
+	{
+		$name = (string) ($method['name'] ?? '');
+		$signature = trim((string) ($method['signature'] ?? ''));
+		if ($signature === '' || !str_contains($signature, '(')) {
+			$signature = $name . '()';
+		}
+		$returnType = trim((string) ($method['return_type'] ?? ''));
+		if ($returnType !== '' && preg_match('/\)\s*:/', $signature) !== 1) {
+			$signature .= ': ' . $returnType;
+		}
+		return $signature;
+	}
+
+	/** `#[\Override]` существует только с PHP 8.3 — на старых версиях не пишем. */
+	private function overrideAttributeEnabled(): bool
+	{
+		$version = $this->config?->phpVersion ?? 'auto';
+		if ($version === 'auto') {
+			$version = PHP_VERSION;
+		}
+		return version_compare($version, '8.3', '>=');
 	}
 
 	/** Короткое значение константы для подписи в списке. */

@@ -6,7 +6,7 @@
  *
  * Запуск: npm run compile && node scripts/e2e-lsp.mjs
  */
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { mkdtempSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -1728,6 +1728,115 @@ check(
 	'PHP: completion $this->get → getMap',
 );
 
+// Переопределения: имя метода в теле класса → готовая сигнатура предка.
+// Файл намеренно не сохранён (его нет в индексе) — предок берётся из текста.
+const overrideText = [
+	'<?php',
+	'namespace Vendor\\Demo\\Orm;',
+	'',
+	'use Bitrix\\Main\\ORM\\Data\\DataManager;',
+	'use Demo\\I1;',
+	'',
+	'class NewTable extends DataManager',
+	'{',
+	'    getL',
+	'}',
+	'',
+	'class OverriddenTable extends OrmTable',
+	'{',
+	'    public static function getList(array $parameters = []): QueryResult',
+	'    {',
+	'    }',
+	'',
+	'    getL',
+	'}',
+	'',
+	'class ImplTable implements I1',
+	'{',
+	'    iface',
+	'}',
+	'',
+].join('\n');
+const overrideUri = pathToFileURL(path.join(site, 'local/php_interface/override_completion.php')).toString();
+send({
+	jsonrpc: '2.0',
+	method: 'textDocument/didOpen',
+	params: { textDocument: { uri: overrideUri, languageId: 'php', version: 1, text: overrideText } },
+});
+await waitFor((message) => message.method === 'textDocument/publishDiagnostics' && message.params.uri === overrideUri);
+
+const overridePrefix = overrideText.indexOf('\n    getL\n') + '\n    '.length;
+const overridePosition = positionAt(overrideText, overridePrefix + 'getL'.length);
+const overrideRequest = request('textDocument/completion', {
+	textDocument: { uri: overrideUri },
+	position: overridePosition,
+});
+send(overrideRequest);
+const overrideCompletion = await waitFor((message) => message.id === overrideRequest.id);
+const overrideItems = Array.isArray(overrideCompletion.result) ? overrideCompletion.result : [];
+const getListOverride = overrideItems.find((item) => item.label === 'getList');
+check(Boolean(getListOverride), 'PHP: completion переопределения getL → getList');
+const overrideSnippet = getListOverride?.textEdit?.newText ?? '';
+check(
+	overrideSnippet.includes('public static function getList(array $parameters = []): QueryResult'),
+	'PHP: сниппет переопределения берёт видимость, static и возвращаемый тип родителя',
+);
+check(overrideSnippet.includes('{\n\t$0\n}'), 'PHP: сниппет переопределения с телом и курсором');
+check(
+	getListOverride?.textEdit?.range?.start?.line === overridePosition.line &&
+		getListOverride?.textEdit?.range?.start?.character === overridePosition.character - 'getL'.length &&
+		getListOverride?.textEdit?.range?.end?.character === overridePosition.character,
+	'PHP: сниппет заменяет набранное имя, а не всю строку',
+);
+const overridePhpVersion = (() => {
+	const configured = process.env.BITRIX_PHP_VERSION;
+	if (configured && configured !== 'auto') {
+		return configured;
+	}
+	try {
+		return execFileSync(phpBinary, ['-r', 'echo PHP_VERSION;'], { encoding: 'utf8' }).trim();
+	} catch {
+		return '0.0';
+	}
+})();
+const [phpMajor, phpMinor] = overridePhpVersion.split('.').map((part) => Number.parseInt(part, 10));
+const overrideAttributeExpected = phpMajor > 8 || (phpMajor === 8 && phpMinor >= 3);
+check(
+	overrideSnippet.startsWith(overrideAttributeExpected ? '#[\\Override]\npublic static' : 'public static'),
+	'PHP: переопределение помечается #[\\Override] на PHP 8.3+',
+);
+
+const declaredOverrideIndex = overrideText.indexOf('\n    getL\n', overridePrefix) + '\n    '.length;
+const declaredOverrideRequest = request('textDocument/completion', {
+	textDocument: { uri: overrideUri },
+	position: positionAt(overrideText, declaredOverrideIndex + 'getL'.length),
+});
+send(declaredOverrideRequest);
+const declaredOverrideCompletion = await waitFor((message) => message.id === declaredOverrideRequest.id);
+const declaredOverrideItems = Array.isArray(declaredOverrideCompletion.result)
+	? declaredOverrideCompletion.result
+	: [];
+check(
+	!declaredOverrideItems.some((item) => item.label === 'getList'),
+	'PHP: уже объявленный в классе метод не предлагается как переопределение',
+);
+
+// Интерфейс без родительского класса: методы тоже должны подсказываться.
+const implOffset = overrideText.lastIndexOf('\n    iface\n') + '\n    '.length;
+const implRequest = request('textDocument/completion', {
+	textDocument: { uri: overrideUri },
+	position: positionAt(overrideText, implOffset + 'iface'.length),
+});
+send(implRequest);
+const implCompletion = await waitFor((message) => message.id === implRequest.id);
+const implItems = Array.isArray(implCompletion.result) ? implCompletion.result : [];
+const implOverride = implItems.find((item) => item.label === 'iface1');
+check(Boolean(implOverride), 'PHP: переопределение метода интерфейса (implements)');
+check(
+	(implOverride?.textEdit?.newText ?? '').includes('public function iface1(int $a): void'),
+	'PHP: сниппет интерфейса берёт сигнатуру метода',
+);
+
 const methodHoverRequest = request('textDocument/hover', {
 	textDocument: { uri: methodUri },
 	position: positionAt(methodText, getMapCall + 'self::get'.length),
@@ -2867,6 +2976,21 @@ check(
 	declarationHover.result?.contents?.value?.includes('Выполняет работу компонента') &&
 		declarationHover.result?.contents?.value?.includes('Переопределяет'),
 	'PHP: hover объявления подхватывает doc родителя',
+);
+
+// CodeLens над переопределением: чей метод и переход к объявлению родителя.
+const overrideLensRequest = request('textDocument/codeLens', {
+	textDocument: { uri: childUri },
+	range: { start: { line: 0, character: 0 }, end: { line: 20, character: 0 } },
+});
+send(overrideLensRequest);
+const overrideLensResult = await waitFor((message) => message.id === overrideLensRequest.id);
+const childLenses = Array.isArray(overrideLensResult.result) ? overrideLensResult.result : [];
+const overrideLens = childLenses.find((item) => item.command?.title === 'переопределяет ParentWorker::work()');
+check(Boolean(overrideLens), 'PHP: codeLens «переопределяет Предок::метод()» над объявлением');
+check(
+	overrideLens?.command?.arguments?.[2]?.[0]?.uri?.endsWith('/parent_worker.php'),
+	'PHP: codeLens переопределения ведёт к методу родителя',
 );
 
 // PHP: $arResult в шаблоне компонента.

@@ -117,7 +117,7 @@ final class Server
 		$this->jsSignatureHelp = new JsSignatureHelpProvider($this->repository);
 		$typeInference = new PhpTypeInference($this->repository);
 		$methodResolver = new PhpMethodResolver($this->repository, $typeInference);
-		$this->phpCompletion = new PhpCompletionProvider($this->repository, $typeInference);
+		$this->phpCompletion = new PhpCompletionProvider($this->repository, $typeInference, config: $this->config);
 		$this->phpHover = new PhpHoverProvider($this->repository, $methodResolver, $typeInference);
 		$this->phpDefinition = new PhpDefinitionProvider($this->repository, $methodResolver);
 		$this->phpReferences = new PhpReferenceProvider($this->repository, $methodResolver);

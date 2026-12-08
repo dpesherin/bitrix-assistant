@@ -14,7 +14,7 @@ use BitrixLsp\Support\TextDocument;
  */
 final class PhpDocumentContext
 {
-	/** @var array<int, array{name: string, kind: string, fqcn: string, namespace: string, extends: ?string, start: int, end: int, methods: array<int, array{name: string, start: int, end: int, params: array<string, string>}>, properties: array<int, array{name: string, type: string}>}> */
+	/** @var array<int, array{name: string, kind: string, fqcn: string, namespace: string, extends: ?string, implements: array<int, string>, start: int, end: int, methods: array<int, array{name: string, start: int, end: int, params: array<string, string>}>, properties: array<int, array{name: string, type: string}>}> */
 	private array $classes = [];
 	/** @var array<string, string> */
 	private array $uses = [];
@@ -96,7 +96,7 @@ final class PhpDocumentContext
 	}
 
 	/**
-	 * @return array{name: string, fqcn: string, namespace: string, extends: ?string, start: int, end: int, methods: array<int, array{name: string, start: int, end: int, params: array<string, string>}>}|null
+	 * @return array{name: string, fqcn: string, namespace: string, extends: ?string, implements: array<int, string>, start: int, end: int, methods: array<int, array{name: string, start: int, end: int, params: array<string, string>}>}|null
 	 */
 	public function classAt(int $offset): ?array
 	{
@@ -344,6 +344,15 @@ final class PhpDocumentContext
 			if (preg_match('/\bextends\s+([A-Za-z0-9_\\\\]+)/', $header, $extendsMatch) === 1) {
 				$extends = ltrim($extendsMatch[1], '\\');
 			}
+			$implements = [];
+			if (preg_match('/\bimplements\s+([A-Za-z0-9_\\\\,\s]+)/', $header, $implementsMatch) === 1) {
+				foreach (explode(',', $implementsMatch[1]) as $implemented) {
+					$implemented = ltrim(trim($implemented), '\\');
+					if ($implemented !== '') {
+						$implements[] = $implemented;
+					}
+				}
+			}
 			$fqcn = $this->namespace !== '' ? $this->namespace . '\\' . $name : $name;
 			$methods = $this->parseMethods($bodyOpen, $bodyClose);
 			$properties = $this->parseProperties($bodyOpen, $bodyClose);
@@ -353,6 +362,7 @@ final class PhpDocumentContext
 				'fqcn' => $fqcn,
 				'namespace' => $this->namespace,
 				'extends' => $extends,
+				'implements' => $implements,
 				'start' => $match[0][1],
 				'end' => $bodyClose,
 				'methods' => $methods,
