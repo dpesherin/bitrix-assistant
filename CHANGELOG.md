@@ -3,6 +3,16 @@
 Что меняется для вас — по-человечески: что было не так и что теперь.
 Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), версии — [SemVer](https://semver.org/lang/ru/).
 
+## [0.7.6] - 2026-12-08
+
+### Исправлено
+
+- Клик по CodeLens («переопределяет …», «N наследников», «N переопределений»)
+  больше не падает с ошибкой «argument does not match one of these constraints».
+  Аргументы команды приходят из LSP обычным JSON (`uri` строкой, позиция
+  `{line, character}`), а `editor.action.showReferences` требует типы VS Code —
+  теперь они преобразуются на клиенте перед вызовом.
+
 ## [0.7.5] - 2026-12-08
 
 ### Добавлено
