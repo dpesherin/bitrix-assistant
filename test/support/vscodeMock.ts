@@ -49,6 +49,39 @@ export function mockFolder(fsPath: string): MockFolder {
 	};
 }
 
+class MockUri {
+	constructor(public scheme: string, public path: string) {}
+
+	get fsPath(): string {
+		return this.path;
+	}
+
+	toString(): string {
+		return `${this.scheme}://${this.path}`;
+	}
+
+	static file(fsPath: string): MockUri {
+		return new MockUri('file', fsPath);
+	}
+
+	static parse(value: string): MockUri {
+		const match = /^([a-z][a-z0-9+.-]*):\/\/(.*)$/i.exec(value);
+		return match ? new MockUri(match[1], match[2]) : new MockUri('file', value);
+	}
+}
+
+class MockPosition {
+	constructor(public line: number, public character: number) {}
+}
+
+class MockRange {
+	constructor(public start: MockPosition, public end: MockPosition) {}
+}
+
+class MockLocation {
+	constructor(public uri: MockUri, public range: MockRange) {}
+}
+
 const mock = {
 	workspace: {
 		get workspaceFolders(): MockFolder[] | undefined {
@@ -102,11 +135,10 @@ const mock = {
 			return undefined;
 		},
 	},
-	Uri: {
-		file(fsPath: string) {
-			return { fsPath, scheme: 'file', toString: () => `file://${fsPath}` };
-		},
-	},
+	Uri: MockUri,
+	Position: MockPosition,
+	Range: MockRange,
+	Location: MockLocation,
 	EventEmitter: MockEventEmitter,
 	CancellationError: class MockCancellationError extends Error {},
 	ConfigurationTarget: { Global: 1, Workspace: 2, WorkspaceFolder: 3 },

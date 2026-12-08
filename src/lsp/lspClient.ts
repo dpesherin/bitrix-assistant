@@ -12,6 +12,7 @@ import {
 import { log, errorMessage } from '../log';
 import { BitrixIndexer, resolveLayout } from '../indexer/indexer';
 import { readSettings } from '../settings';
+import { normalizeShowReferencesLenses } from './codeLensCommands';
 import type { ProjectPhpStore } from '../php/projectPhp';
 import type { DiagnosticsScope } from './diagnosticsScope';
 import { resolveLspLaunches } from './platform';
@@ -187,6 +188,12 @@ export class BitrixLanguageClient implements vscode.Disposable {
 				provideCompletionItem: async (document, position, context, token, next) => {
 					await new Promise((resolve) => setTimeout(resolve, 25));
 					return next(document, position, context, token);
+				},
+				// Аргументы CodeLens приходят из JSON: без преобразования в типы
+				// VS Code `editor.action.showReferences` падает на проверке аргументов.
+				provideCodeLenses: async (document, token, next) => {
+					const lenses = await next(document, token);
+					return Array.isArray(lenses) ? normalizeShowReferencesLenses(lenses) : lenses;
 				},
 			},
 			documentSelector: [
